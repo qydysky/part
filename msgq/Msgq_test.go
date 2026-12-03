@@ -487,6 +487,15 @@ func Test_Pull_tag_chan2(t *testing.T) {
 	}()
 }
 
+func Test_Pull_tag_chan3(t *testing.T) {
+	t.Parallel()
+	mq := New()
+	cancle, a := mq.Pull_tag_chan[int](`a`, 1, context.Background())
+	go mq.Push_tag(`a`, 1)
+	go func() { <-a }()
+	go cancle()
+}
+
 func Test_msgq1(t *testing.T) {
 	t.Parallel()
 	mq := New()

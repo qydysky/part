@@ -254,7 +254,7 @@ func (m *Msgq) Pull_tag_chan[T any](key string, size int, ctx context.Context) (
 		default:
 			cancelC()
 			unreg()
-			close(c)
+			// close(c)
 		}
 	}, c
 }
@@ -468,7 +468,7 @@ func (m *MsgType[T]) Pull_tag_chan(key string, size int, ctx context.Context) (c
 		default:
 			cancelC()
 			unreg()
-			close(c)
+			// close(c)
 		}
 	}, c
 }
