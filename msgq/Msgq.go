@@ -9,6 +9,7 @@ import (
 	"go/build"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -228,8 +229,11 @@ func (m *Msgq) PushLockSign(Tag string) {
 func (m *Msgq) Pull_tag_chan[T any](key string, size int, ctx context.Context) (cancel func(), ch <-chan T) {
 	c := make(chan T, size)
 	ctx, cancelC := context.WithCancel(ctx)
+	var running sync.WaitGroup
 	unreg := m.Register(func(data *Msgq_tag_data[T]) bool {
 		if data.Tag == key {
+			running.Add(1)
+			defer running.Done()
 			select {
 			case <-ctx.Done():
 				close(c)
@@ -254,7 +258,8 @@ func (m *Msgq) Pull_tag_chan[T any](key string, size int, ctx context.Context) (
 		default:
 			cancelC()
 			unreg()
-			// close(c)
+			running.Wait()
+			close(c)
 		}
 	}, c
 }
@@ -442,8 +447,11 @@ func (m *MsgType[T]) PushLock_tag(Tag string, Data T) {
 func (m *MsgType[T]) Pull_tag_chan(key string, size int, ctx context.Context) (cancel func(), ch <-chan T) {
 	c := make(chan T, size)
 	ctx, cancelC := context.WithCancel(ctx)
+	var running sync.WaitGroup
 	unreg := m.m.Register(func(data *MsgType_tag_data[T]) bool {
 		if data.Tag == key {
+			running.Add(1)
+			defer running.Done()
 			select {
 			case <-ctx.Done():
 				close(c)
@@ -468,7 +476,8 @@ func (m *MsgType[T]) Pull_tag_chan(key string, size int, ctx context.Context) (c
 		default:
 			cancelC()
 			unreg()
-			// close(c)
+			running.Wait()
+			close(c)
 		}
 	}, c
 }
