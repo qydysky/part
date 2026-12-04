@@ -11,7 +11,7 @@ import (
 const sleepDru = 100
 
 var (
-	ptr            = new(struct{})
+	ptr            = new(int)
 	ErrWaitTo      = errors.New("ErrWaitTo")
 	ErrNothingWait = errors.New("ErrNothingWait")
 	ErrDoneCalled  = errors.New("ErrDoneCalled")
