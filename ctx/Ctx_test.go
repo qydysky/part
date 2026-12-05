@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -908,4 +909,341 @@ func TestMergeCtxPropagationBreaksOnNonCancellableCtx(t *testing.T) {
 		t.Fatalf("上游 a 取消后，下游 ctxC 未被取消：MergeCtx 依赖本节点 ctx.Done() 向下游传播取消，" +
 			"当节点携带 cancle 但传入 ctx 不可取消(Done()==nil)时，传播在 b 处中断，违反 MergeCtx 文档约定")
 	}
+}
+
+// TestCallCancelNilCarriedCancelShouldNotPanic 证明 Ctx.go 的 CarryCancel/CallCancel 存在缺陷。
+//
+// 缺陷根因（见 Ctx.go 中的 CarryCancel / CallCancel 实现）：
+//   - CarryCancel 直接把传入的 cancelFunc 写入 context：context.WithValue(ctx, &selfCancel, cancelFunc)；
+//   - CallCancel 取出后判断 `pt, ok := ctx.Value(&selfCancel).(context.CancelFunc)`，ok 为真便调用 pt()。
+//
+// 当调用方把一个值为 nil 的 context.CancelFunc 交给 CarryCancel（例如 cancel 变量在条件分支中
+// 可能未被赋值）时，context 中存放的是“类型为 context.CancelFunc、值为 nil”的接口值：
+//   - 取出的接口值本身非 nil，因此类型断言 ok == true；
+//   - 但 pt 是 nil 函数值，执行 pt() 会触发 nil pointer dereference，令进程崩溃。
+//
+// 注意：同文件的 MergeCtx 对显式传入的 nil cancle 已做 `cancle[0] != nil` 保护（见
+// TestMergeCtxNilCancelPanic），而 CarryCancel/CallCancel 缺少同等保护，属于不一致的遗漏。
+//
+// 期望：既然没有真正携带可用的 cancel，CallCancel 应返回 ErrNotCarryYet（与“未携带”语义一致），
+// 或至少安全地不做任何事；绝不应当 panic。实际：发生 panic。
+func TestCallCancelNilCarriedCancelShouldNotPanic(t *testing.T) {
+	t.Parallel()
+
+	ctx := CarryCancel(context.Background(), nil)
+
+	var gotErr error
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("CallCancel 在携带 nil cancel 时发生 panic（应返回 ErrNotCarryYet 而非崩溃）：%v", r)
+			}
+		}()
+		gotErr = CallCancel(ctx)
+	}()
+
+	// 放宽断言：只要不 panic，返回 nil 或 ErrNotCarryYet 均可接受。
+	if gotErr != nil && !errors.Is(gotErr, ErrNotCarryYet) {
+		t.Fatalf("携带 nil cancel 时 CallCancel 应安全返回，实际返回 %v", gotErr)
+	}
+}
+
+// TestMergeCtxInertCtxGoroutineLeak 证明 MergeCtx 对“永远不会被取消”的 context 会泄漏 goroutine。
+//
+// 缺陷根因（见 Ctx.go 中 MergeCtx 的实现）：每调用一次 MergeCtx 都会启动一个 goroutine，在 select
+// 中同时监听父节点的 t.ctxc 与传入 ctx.Done()：
+//
+//	go func() {
+//		select {
+//		case <-t.ctxc:
+//			...
+//		case <-ctx.Done():
+//		}
+//	}()
+//
+// 当：
+//   - t 来自 NewMergeCtx()，其 t.ctxc 为 context.Background().Done()，即 nil；且
+//   - 传入的 ctx 为 context.Background()，其 Done() 亦为 nil；
+//
+// 两个监听分支都是对 nil channel 的接收，select 将永远阻塞，该 goroutine 再无任何退出机会。
+// 于是每连接一个这样的“惰性”节点，就泄漏一个永不退出的 goroutine（正常可取消链路不会泄漏）。
+//
+// 为隔离测试进程内其它 goroutine 的干扰，本用例在子进程中创建若干此类节点，并通过 goroutine
+// 栈转储统计阻塞在 MergeCtx 内的 goroutine 数量；若新增数量达到创建数量，即判定为泄漏。
+func TestMergeCtxInertCtxGoroutineLeak(t *testing.T) {
+	const envKey = "CTX_MERGE_INERT_LEAK_CHILD"
+
+	if os.Getenv(envKey) == "1" {
+		countMergeCtxGoroutines := func() int {
+			buf := make([]byte, 4<<20)
+			n := runtime.Stack(buf, true)
+			return strings.Count(string(buf[:n]), "(*Mctx).MergeCtx.func")
+		}
+		const N = 40
+		runtime.GC()
+		time.Sleep(time.Millisecond * 50)
+		before := countMergeCtxGoroutines()
+		for i := 0; i < N; i++ {
+			NewMergeCtx().MergeCtx(context.Background())
+		}
+		runtime.GC()
+		time.Sleep(time.Millisecond * 100)
+		after := countMergeCtxGoroutines()
+		if after-before >= N {
+			os.Exit(3) // 检测到泄漏
+		}
+		os.Exit(0)
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestMergeCtxInertCtxGoroutineLeak$", "-test.count=1")
+	cmd.Env = append(os.Environ(), envKey+"=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		// 子进程未检测到泄漏，缺陷已不复现。
+		return
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 3 {
+		t.Fatalf("MergeCtx 对不可取消的 context 泄漏 goroutine：每连接一个惰性节点即泄漏一个永不退出的 goroutine\n%s", out)
+	}
+	t.Fatalf("子进程异常退出：%v\n%s", err, out)
+}
+
+// TestMergeCtxInertCtxGoroutineLeakNonBackground 证明 MergeCtx 针对 goroutine 泄漏的修复不完整。
+//
+// 现有实现用
+//
+//	if ctx == context.Background() {
+//		return t
+//	}
+//
+// 只特判了「恰好等于 context.Background()」这一种情况，从而使 TestMergeCtxInertCtxGoroutineLeak
+// 通过。但 MergeCtx 启动的传播 goroutine 是否会永久阻塞，取决于它的两个 select 分支是否都为
+// nil channel（nil channel 的接收会永远阻塞）：
+//
+//	go func() {
+//		select {
+//		case <-t.ctx.Done():
+//			...
+//		case <-ctx.Done():
+//		}
+//		innerCancle()
+//	}()
+//
+// 因此真正决定是否泄漏的是 `ctx.Done() == nil`，而不仅仅是 `ctx == context.Background()`。
+// 除 context.Background() 之外，还有许多常见 context 同样满足 `Done() == nil`：
+//   - context.TODO()                                  （语义上与 Background 等价）
+//   - context.WithoutCancel(x)                        （标准库提供的“不可取消”包装）
+//   - context.WithValue(context.Background(), k, v)   （只携带值、未附加取消）
+//
+// 当这些 context 连接到 NewMergeCtx()（其 t.ctx 也是 Background，Done() 为 nil）时，两个
+// select 分支都是对 nil channel 的接收，goroutine 永不退出，于是每连接一个就泄漏一个 goroutine。
+// 这说明修复只覆盖了 Background 特例，并未覆盖根因。
+//
+// 本用例在子进程中分别连接上述三类 context，通过 goroutine 栈转储统计阻塞在 MergeCtx 内部的
+// goroutine 数量；若新增数量达到创建数量，即判定为泄漏。
+func TestMergeCtxInertCtxGoroutineLeakNonBackground(t *testing.T) {
+	const envKey = "CTX_MERGE_INERT_LEAK_NONBG_CHILD"
+
+	if os.Getenv(envKey) == "1" {
+		countMergeCtxGoroutines := func() int {
+			buf := make([]byte, 8<<20)
+			n := runtime.Stack(buf, true)
+			return strings.Count(string(buf[:n]), "(*Mctx).MergeCtx.func")
+		}
+		const N = 20
+		runtime.GC()
+		time.Sleep(time.Millisecond * 50)
+		before := countMergeCtxGoroutines()
+		for i := 0; i < N; i++ {
+			NewMergeCtx().MergeCtx(context.TODO())
+		}
+		for i := 0; i < N; i++ {
+			NewMergeCtx().MergeCtx(context.WithoutCancel(context.Background()))
+		}
+		for i := 0; i < N; i++ {
+			NewMergeCtx().MergeCtx(context.WithValue(context.Background(), "k", "v"))
+		}
+		runtime.GC()
+		time.Sleep(time.Millisecond * 150)
+		after := countMergeCtxGoroutines()
+		if after-before >= 3*N {
+			os.Exit(3) // 检测到泄漏
+		}
+		os.Exit(0)
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestMergeCtxInertCtxGoroutineLeakNonBackground$", "-test.count=1")
+	cmd.Env = append(os.Environ(), envKey+"=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		// 子进程未检测到泄漏，缺陷已不复现。
+		return
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 3 {
+		t.Fatalf("MergeCtx 仅特判了 context.Background()；对 context.TODO()/context.WithoutCancel()/"+
+			"WithValue(Background) 等 Done()==nil 的 context 仍会各泄漏一个永不退出的 goroutine：\n%s", out)
+	}
+	t.Fatalf("子进程异常退出：%v\n%s", err, out)
+}
+
+// TestMergeCtxNilDoneNoCancleUselessGoroutine 证明 MergeCtx 目前的修复仍不完整：
+// 当传入 ctx 不可取消（Done()==nil）且未携带 cancle 时，合并对取消传播没有任何贡献，
+// 却仍会为每次合并启动一个“醒来后什么也不做”的 goroutine，并让它一直阻塞在父 ctx 上。
+//
+// 缺陷根因（见 Ctx.go 中 MergeCtx 实现）：
+//
+//	if ctx.Done() == nil {
+//		if t.ctx.Done() != nil {
+//			go func() {
+//				<-t.ctx.Done()
+//				if len(cancle) != 0 && cancle[0] != nil {
+//					cancle[0]()
+//				}
+//			}()
+//		}
+//		return t
+//	}
+//
+// 该 goroutine 的唯一职责是在“父 ctx 结束”时调用 cancle；当调用方没有提供 cancle 时
+// （例如最常见的 MergeCtx(context.Background()/context.TODO()/WithoutCancel(x))），它被唤醒后
+// 什么也不做。然而在父 ctx 结束之前它会一直存活——父 ctx 往往是长生命周期的应用级 context
+// （只在进程退出时取消），于是这类“无意义 goroutine”会随合并次数无限累积，且在此期间无法回收。
+//
+// 注意：这与已有 TestMergeCtxInertCtxGoroutineLeak*（父为 NewMergeCtx、两个 select 分支都是
+// nil channel、goroutine 永无退出机会）不同；本用例的父 ctx 是可取消的，goroutine 最终能退出，
+// 但它在整个父 ctx 生命周期内纯属浪费，并且每次合并都新增一个。
+//
+// 本用例在子进程中先建立一个可取消的父节点，再分别合并 N 个 Background / TODO /
+// WithoutCancel(Background) / WithValue(Background)（全部 Done()==nil 且不传 cancle）。
+// 通过 goroutine 栈转储统计阻塞在 MergeCtx 内的 goroutine 数量；若新增数量达到 4N，即判定缺陷存在。
+func TestMergeCtxNilDoneNoCancleUselessGoroutine(t *testing.T) {
+	const envKey = "CTX_MERGE_NILDONE_NO_CANCLE_CHILD"
+
+	if os.Getenv(envKey) == "1" {
+		countMergeCtxGoroutines := func() int {
+			buf := make([]byte, 8<<20)
+			n := runtime.Stack(buf, true)
+			return strings.Count(string(buf[:n]), "(*Mctx).MergeCtx.func")
+		}
+
+		// 可取消的父节点（模拟长生命周期的应用级 context，本用例期间不取消）。
+		parent, cancelParent := context.WithCancel(context.Background())
+		p := NewMergeCtx().MergeCtx(parent, cancelParent)
+
+		runtime.GC()
+		time.Sleep(time.Millisecond * 50)
+		before := countMergeCtxGoroutines()
+
+		// 这些 ctx 全部 Done()==nil 且不携带 cancle：对取消传播没有任何作用，不应产生 goroutine。
+		const N = 20
+		for i := 0; i < N; i++ {
+			p.MergeCtx(context.Background())
+		}
+		for i := 0; i < N; i++ {
+			p.MergeCtx(context.TODO())
+		}
+		for i := 0; i < N; i++ {
+			p.MergeCtx(context.WithoutCancel(context.Background()))
+		}
+		for i := 0; i < N; i++ {
+			p.MergeCtx(context.WithValue(context.Background(), "k", "v"))
+		}
+
+		runtime.GC()
+		time.Sleep(time.Millisecond * 150)
+		mid := countMergeCtxGoroutines()
+		if mid-before >= 4*N {
+			os.Exit(3) // 检测到无意义 goroutine 随合并次数增长
+		}
+		cancelParent()
+		os.Exit(0)
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestMergeCtxNilDoneNoCancleUselessGoroutine$", "-test.count=1")
+	cmd.Env = append(os.Environ(), envKey+"=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		// 子进程未检测到该缺陷（已不再为无 cancle 的惰性合并创建 goroutine）。
+		return
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 3 {
+		t.Fatalf("对“不可取消(ctx.Done()==nil)且未携带 cancle”的 ctx，MergeCtx 仍为每次合并启动一个仅阻塞等待父 ctx.Done()、"+
+			"醒来后什么都不做的 goroutine；在父 ctx 存活期间这类 goroutine 会随合并次数无限累积：\n%s", out)
+	}
+	t.Fatalf("子进程异常退出：%v\n%s", err, out)
+}
+
+// TestMergeCtxNonCancellableCtxWithCancelGoroutineLeak 证明 MergeCtx 针对惰性节点的特判不完整，
+// 仍会泄漏永不退出的 goroutine。
+//
+// 现有保护（见 Ctx.go 中 MergeCtx 的实现）：
+//
+//	if ctx.Done() == nil && (len(cancle) == 0 || cancle[0] == nil) {
+//		return t
+//	}
+//
+// 它只在【未提供 cancle】时跳过惰性节点；一旦提供 cancle，即便两个被监听的 channel 都为 nil
+// 也会照常启动 goroutine：
+//
+//	go func() {
+//		select {
+//		case <-t.ctx.Done(): // 父 ctx 不可取消（如 NewMergeCtx 的 Background）→ nil
+//		case <-ctx.Done():   // 传入 ctx 不可取消（如 context.WithoutCancel）→ nil
+//		}
+//		...
+//	}()
+//
+// 当传入的 ctx 不可取消(Done()==nil)、但调用方又显式提供了 cancle，且父节点同样不可取消
+// （例如 NewMergeCtx()，其 t.ctx 为 context.Background()）时，select 的两个分支都是对 nil
+// channel 的接收，该 goroutine 将永久阻塞、永不退出。
+//
+// 更关键的是：即使调用方随后调用传入的 cancle 也无法解除阻塞——cancle 只作用于传入的 ctx，
+// 而传入的 ctx 恰为不可取消的包装(context.WithoutCancel)，其 Done() 永远为 nil；父为
+// Background 的 Done() 同样为 nil。于是每次这类合并都会泄漏一个无法回收的 goroutine。
+//
+// 本用例在子进程中创建 N 个此类节点，通过 goroutine 栈转储统计阻塞在 MergeCtx 内的
+// goroutine 数量；若新增数量达到 N，即判定为泄漏。
+func TestMergeCtxNonCancellableCtxWithCancelGoroutineLeak(t *testing.T) {
+	const envKey = "CTX_MERGE_NONCANCEL_WITH_CANCEL_CHILD"
+
+	if os.Getenv(envKey) == "1" {
+		countMergeCtxGoroutines := func() int {
+			buf := make([]byte, 8<<20)
+			n := runtime.Stack(buf, true)
+			return strings.Count(string(buf[:n]), "(*Mctx).MergeCtx.func")
+		}
+		const N = 30
+		runtime.GC()
+		time.Sleep(time.Millisecond * 50)
+		before := countMergeCtxGoroutines()
+		for i := 0; i < N; i++ {
+			// 该 cancle 独立于传入 ctx，即使调用也无法解除 goroutine 的阻塞。
+			_, cancel := context.WithCancel(context.Background())
+			NewMergeCtx().MergeCtx(context.WithoutCancel(context.Background()), cancel)
+		}
+		runtime.GC()
+		time.Sleep(time.Millisecond * 150)
+		after := countMergeCtxGoroutines()
+		if after-before >= N {
+			os.Exit(3) // 检测到泄漏
+		}
+		os.Exit(0)
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestMergeCtxNonCancellableCtxWithCancelGoroutineLeak$", "-test.count=1")
+	cmd.Env = append(os.Environ(), envKey+"=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		// 子进程未检测到泄漏，缺陷已不复现。
+		return
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 3 {
+		t.Fatalf("MergeCtx 在“传入 ctx 不可取消(Done()==nil)且显式提供 cancle、父节点同样不可取消”时，"+
+			"仍会启动一个两个 select 分支均为 nil channel 的 goroutine，永久阻塞、永不退出：\n%s", out)
+	}
+	t.Fatalf("子进程异常退出：%v\n%s", err, out)
 }

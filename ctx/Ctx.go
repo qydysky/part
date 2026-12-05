@@ -169,7 +169,7 @@ func CarryCancel(ctx context.Context, cancelFunc context.CancelFunc) context.Con
 }
 
 func CallCancel(ctx context.Context) error {
-	if pt, ok := ctx.Value(&selfCancel).(context.CancelFunc); ok {
+	if pt, ok := ctx.Value(&selfCancel).(context.CancelFunc); ok && pt != nil {
 		pt()
 	} else {
 		return ErrNotCarryYet
@@ -186,28 +186,33 @@ func GenDLCtx(t time.Time) context.Context {
 }
 
 type Mctx struct {
-	ctxc <-chan struct{}
+	ctx context.Context
 }
 
 // 新建ctx序列
 func NewMergeCtx() *Mctx {
-	return &Mctx{context.Background().Done()}
+	return &Mctx{context.Background()}
 }
 
-// 将ctx连接到序列，当本cancle(或者Done)或上级cancle(或者Done)时，传入ctx及后续传入的ctx将取消
+// 将ctx连接到序列，序列通过调用传入的cancle取消传入的ctx
 //
-// 若未传入cancle，则上级cancle()时，传入ctx不会取消，后续传入的ctx将取消。当传入ctx.Done时，后续传入的ctx将取消。
+// 当上级ctxDone时，下级的ctx将取消
+//
+// 若某级未传入cancle，则该级ctx不会取消
 func (t *Mctx) MergeCtx(ctx context.Context, cancle ...context.CancelFunc) (childCtx *Mctx) {
+	if ctx.Done() == nil {
+		return t
+	}
 	innerCtx, innerCancle := context.WithCancel(ctx)
 	go func() {
 		select {
-		case <-t.ctxc:
-			if len(cancle) != 0 && cancle[0] != nil {
-				cancle[0]()
-			}
-			innerCancle()
+		case <-t.ctx.Done():
 		case <-ctx.Done():
 		}
+		if len(cancle) != 0 && cancle[0] != nil {
+			cancle[0]()
+		}
+		innerCancle()
 	}()
-	return &Mctx{innerCtx.Done()}
+	return &Mctx{innerCtx}
 }
