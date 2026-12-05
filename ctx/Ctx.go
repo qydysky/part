@@ -6,13 +6,19 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	pe "github.com/qydysky/part/errors/v2"
 )
 
-const sleepDru = 100
+// const sleepDru = 100
 
 var (
-	ptr            = new(struct{})
-	ErrWaitTo      = errors.New("ErrWaitTo")
+	ptr       = new(int)
+	ErrWaitTo = pe.Action[struct {
+		ErrPlanWaitTo pe.Error
+		ErrActWaitTo  pe.Error
+		M             pe.Method
+	}](`ErrWaitTo`)
 	ErrNothingWait = errors.New("ErrNothingWait")
 	ErrDoneCalled  = errors.New("ErrDoneCalled")
 )
@@ -25,7 +31,7 @@ type Ctx struct {
 
 // planNum 可以为0 表示无法预知的调用次数，如果在mainDone调用前没有WaitCtx、WithWait时，mainDone将返回ErrNothingWait
 //
-// done(wait) 是特别的方法，除了常规结束maxctx功能，还会等待所有WaitCtx、WithWait结束。
+// done(wait) 是特别的方法，除了常规结束maxctx功能，还会等待所有子一级WaitCtx、WithWait结束。
 // 当wait为true时，done总是等待结束。当wait为false或者未传入时，done仅在第一次调用时等待，再次调用返回ErrDoneCalled
 //
 //	mainCtx, mainDone := WithWait(ctx, 0, time.Second)
@@ -67,18 +73,17 @@ func WithWait(sctx context.Context, planNum int32, to ...time.Duration) (dctx co
 		be := time.Now()
 		for ctx.planC.Load() > 0 {
 			if len(to) > 0 && time.Since(be) > to[0] {
-				return ErrWaitTo
+				return ErrWaitTo.ErrPlanWaitTo
 			}
-			time.Sleep(time.Millisecond * sleepDru)
+			// runtime.Gosched()
+			time.Sleep(time.Millisecond)
 		}
 		for ctx.actualC.Load() > 0 {
 			if len(to) > 0 && time.Since(be) > to[0] {
-				return ErrWaitTo
+				return ErrWaitTo.ErrActWaitTo
 			}
-			time.Sleep(time.Millisecond * sleepDru)
-		}
-		if len(to) > 0 && time.Since(be) > to[0] {
-			return ErrWaitTo
+			// runtime.Gosched()
+			time.Sleep(time.Millisecond)
 		}
 		return nil
 	}
@@ -128,14 +133,19 @@ func Done(ctx context.Context) bool {
 //
 // err := errCtx.Get()
 type Value[T any] struct {
+	l    sync.RWMutex
 	data T
 }
 
 func (t *Value[T]) Get() T {
+	t.l.RLock()
+	defer t.l.RUnlock()
 	return t.data
 }
 
 func (t *Value[T]) Set(data T) {
+	t.l.Lock()
+	defer t.l.Unlock()
 	t.data = data
 }
 
@@ -176,67 +186,28 @@ func GenDLCtx(t time.Time) context.Context {
 }
 
 type Mctx struct {
-	child  *Mctx
-	ctx    context.Context
-	cancle context.CancelFunc
-	l      sync.RWMutex
+	ctxc <-chan struct{}
 }
 
 // 新建ctx序列
 func NewMergeCtx() *Mctx {
-	return &Mctx{
-		ctx:    context.Background(),
-		cancle: func() {},
-	}
+	return &Mctx{context.Background().Done()}
 }
 
-// 将ctx连接到序列，当本cancle(或者Done)或上级cancle(或者Done)时，本ctx及后续的ctx将取消
+// 将ctx连接到序列，当本cancle(或者Done)或上级cancle(或者Done)时，传入ctx及后续传入的ctx将取消
 //
-// 若未传入cancle，则上级cancle()时，本ctx不会取消，后续的ctx将取消。当本ctx.Done时，后续的ctx将取消。
+// 若未传入cancle，则上级cancle()时，传入ctx不会取消，后续传入的ctx将取消。当传入ctx.Done时，后续传入的ctx将取消。
 func (t *Mctx) MergeCtx(ctx context.Context, cancle ...context.CancelFunc) (childCtx *Mctx) {
-	childCtx = &Mctx{
-		ctx: ctx,
-	}
-	if len(cancle) > 0 {
-		childCtx.cancle = cancle[0]
-	}
-	t.l.Lock()
-	t.child = childCtx
-	t.l.Unlock()
+	innerCtx, innerCancle := context.WithCancel(ctx)
 	go func() {
 		select {
-		case <-t.ctx.Done():
+		case <-t.ctxc:
+			if len(cancle) != 0 && cancle[0] != nil {
+				cancle[0]()
+			}
+			innerCancle()
 		case <-ctx.Done():
 		}
-		for tmp := childCtx; true; {
-			tmp.l.RLock()
-			child := tmp.child
-			cancle := tmp.cancle
-			tmp.l.RUnlock()
-			if cancle != nil {
-				cancle()
-			}
-			if child != nil {
-				tmp = child
-			} else {
-				break
-			}
-		}
 	}()
-	return
-}
-
-func (t *Mctx) LastCtx() (ctx context.Context) {
-	for tmp := t; true; {
-		tmp.l.RLock()
-		child := tmp.child
-		ctx = tmp.ctx
-		tmp.l.RUnlock()
-		if child != nil {
-			tmp = child
-		} else {
-			break
-		}
-	}
-	return
+	return &Mctx{innerCtx.Done()}
 }
