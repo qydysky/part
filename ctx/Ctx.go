@@ -200,19 +200,62 @@ func NewMergeCtx() *Mctx {
 //
 // 若某级未传入cancle，则该级ctx不会取消
 func (t *Mctx) MergeCtx(ctx context.Context, cancle ...context.CancelFunc) (childCtx *Mctx) {
-	if ctx.Done() == nil {
+	var (
+		preDone     <-chan struct{} = t.ctx.Done()
+		done        <-chan struct{} = ctx.Done()
+		validCancle                 = len(cancle) != 0 && cancle[0] != nil
+		sign        int             = bool2i(preDone != nil)<<2 | bool2i(done != nil)<<1 | bool2i(validCancle)
+	)
+	switch sign {
+	case 0b100:
 		return t
-	}
-	innerCtx, innerCancle := context.WithCancel(ctx)
-	go func() {
-		select {
-		case <-t.ctx.Done():
-		case <-ctx.Done():
-		}
-		if len(cancle) != 0 && cancle[0] != nil {
+	case 0b101:
+		go func() {
+			<-preDone
 			cancle[0]()
-		}
-		innerCancle()
-	}()
-	return &Mctx{innerCtx}
+		}()
+		return t
+	case 0b110:
+		innerCtx, innerCancle := context.WithCancel(ctx)
+		go func() {
+			select {
+			case <-preDone:
+			case <-done:
+			}
+			innerCancle()
+		}()
+		return &Mctx{innerCtx}
+	case 0b111:
+		innerCtx, innerCancle := context.WithCancel(ctx)
+		go func() {
+			select {
+			case <-preDone:
+			case <-done:
+			}
+			cancle[0]()
+			innerCancle()
+		}()
+		return &Mctx{innerCtx}
+	case 0b000:
+		return t
+	case 0b001:
+		return t
+	case 0b010:
+		return &Mctx{ctx}
+	case 0b011:
+		go func() {
+			<-done
+			cancle[0]()
+		}()
+		return &Mctx{ctx}
+	}
+	return t
+}
+
+func bool2i(b bool) int {
+	if b {
+		return 1
+	} else {
+		return 0
+	}
 }

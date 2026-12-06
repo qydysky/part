@@ -1247,3 +1247,211 @@ func TestMergeCtxNonCancellableCtxWithCancelGoroutineLeak(t *testing.T) {
 	}
 	t.Fatalf("子进程异常退出：%v\n%s", err, out)
 }
+
+// TestMergeCtxDropsProvidedCancelWhenCtxNotCancellable 证明 MergeCtx 会丢弃调用方显式
+// 传入的 cancle。
+//
+// 文档约定（见 Ctx.go 中 MergeCtx 的注释）：
+//
+//	将ctx连接到序列，序列通过调用传入的cancle取消传入的ctx
+//	当上级ctxDone时，下级的ctx将取消
+//	若某级未传入cancle，则该级ctx不会取消
+//
+// 即：当某一级传入了 cancle 时，上级 ctx 结束后，序列应当调用该 cancle。但当前实现
+// 遇到 `ctx.Done() == nil` 会直接返回父节点，cancle 被静默丢弃：
+//
+//	if ctx.Done() == nil {
+//		return t
+//	}
+//
+// 于是即便调用方显式提供了 cancle（例如该 cancle 用于停止与不可取消 ctx 关联的后台
+// 任务），在上级取消后它也永远不会被调用。重构前基于 child 链的实现会沿链逐级调用各
+// 节点的 cancle（见提交 58d522d），因此这是重写引入的回归。
+//
+// 本用例：把“不可取消的 ctx + 显式 cancle”连接到序列，然后取消上游 ctxA，期望该
+// cancle 被调用；实际从未调用，从而证明该缺陷。
+func TestMergeCtxDropsProvidedCancelWhenCtxNotCancellable(t *testing.T) {
+	t.Parallel()
+
+	ctxA, cancelA := context.WithCancel(t.Context())
+
+	// 传入的 ctx 不可取消（Done()==nil），但仍显式提供一个 cancle。
+	var cancelBCalled atomic.Bool
+	_, cancelB := context.WithCancel(context.Background())
+	cancelBFlag := func() {
+		cancelBCalled.Store(true)
+		cancelB()
+	}
+
+	seq := NewMergeCtx()
+	a := seq.MergeCtx(ctxA, cancelA)
+	a.MergeCtx(context.WithoutCancel(context.Background()), cancelBFlag)
+
+	// 上游取消：按文档约定应调用传入的 cancle。
+	cancelA()
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if cancelBCalled.Load() {
+			return
+		}
+		time.Sleep(time.Millisecond * 5)
+	}
+	t.Fatalf("上游 ctxA 已取消，但 MergeCtx 从未调用调用方传入的 cancle：" +
+		"ctx.Done()==nil 时直接 return t 丢弃了 cancle（违反 MergeCtx 文档约定）")
+}
+
+// TestMergeCtxRootCancellableCtxUselessGoroutine 证明 MergeCtx 在根节点上连接“可取消的
+// ctx”时，会为每次合并启动一个永远不会起到作用、却长期存活的 goroutine。
+//
+// 缺陷根因（见 Ctx.go 中 MergeCtx 的实现）：
+//
+//	if ctx.Done() == nil {
+//		return t // 仅拦截了“传入 ctx 不可取消”的情况
+//	}
+//	innerCtx, innerCancle := context.WithCancel(ctx)
+//	go func() {
+//		select {
+//		case <-t.ctx.Done(): // 根节点：t.ctx 为 Background，Done() 为 nil，永不触发
+//		case <-ctx.Done():   // 传入 ctx 可取消
+//		}
+//		...
+//	}()
+//
+// 对根节点 t 而言 t.ctx.Done() 恒为 nil，上游永远不会取消；而传入 ctx 一旦取消，由它
+// 派生的 innerCtx 也会随之取消。因此该 goroutine 即使醒来，也只会做“再次取消传入 ctx +
+// 取消已被取消的 innerCtx”这类无意义操作，真正的取消传播完全由 innerCtx 的派生关系完成，
+// 不依赖该 goroutine。
+//
+// 但由于传入 ctx 是可取消的（Done()!=nil），它不会命中上面的 `ctx.Done()==nil` 早退
+// 分支，于是每连接一个这样的节点就多一个 goroutine；只要该 ctx 存活（例如应用级
+// context 只在进程退出时取消），这些 goroutine 就会持续累积且无法回收。
+//
+// 本用例在子进程中，用一个“可取消但本用例期间不取消”的 ctx 连接 N 个根节点，通过
+// goroutine 栈转储统计阻塞在 MergeCtx 内的 goroutine 数量；若新增数量达到 N，即判定
+// 存在无意义 goroutine 随合并次数累积。
+func TestMergeCtxRootCancellableCtxUselessGoroutine(t *testing.T) {
+	const envKey = "CTX_MERGE_ROOT_CANCEL_USELESS_CHILD"
+
+	if os.Getenv(envKey) == "1" {
+		countMergeCtxGoroutines := func() int {
+			buf := make([]byte, 8<<20)
+			n := runtime.Stack(buf, true)
+			return strings.Count(string(buf[:n]), "(*Mctx).MergeCtx.func")
+		}
+
+		// 可取消、但本用例期间不会取消的 ctx（模拟长期存活的 ctx）。
+		longLived, cancelLongLived := context.WithCancel(context.Background())
+		_ = cancelLongLived
+
+		runtime.GC()
+		time.Sleep(time.Millisecond * 50)
+		before := countMergeCtxGoroutines()
+
+		const N = 30
+		for i := 0; i < N; i++ {
+			NewMergeCtx().MergeCtx(longLived)
+		}
+
+		runtime.GC()
+		time.Sleep(time.Millisecond * 150)
+		after := countMergeCtxGoroutines()
+		if after-before >= N {
+			os.Exit(3)
+		}
+		os.Exit(0)
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestMergeCtxRootCancellableCtxUselessGoroutine$", "-test.count=1")
+	cmd.Env = append(os.Environ(), envKey+"=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		// 子进程未检测到累积，缺陷已不复现。
+		return
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 3 {
+		t.Fatalf("根节点（t.ctx.Done()==nil）连接可取消 ctx 时，MergeCtx 为每次合并启动了一个"+
+			"醒来后无实际作用的 goroutine；该 goroutine 会随合并次数在 ctx 存活期间持续累积：\n%s", out)
+	}
+	t.Fatalf("子进程异常退出：%v\n%s", err, out)
+}
+
+// TestMergeCtxRootCancellableCtxDropsProvidedCancel 证明 MergeCtx 在“根节点上连接可取消的
+// ctx”时会静默丢弃调用方显式传入的 cancle。
+//
+// 缺陷根因（见 Ctx.go 中 MergeCtx 的实现）：
+//
+//	if done == nil && preDone == nil {
+//		return t
+//	}
+//	if done == nil && (len(cancle) == 0 || cancle[0] == nil) {
+//		return t
+//	}
+//	if preDone == nil {
+//		return &Mctx{ctx} // 根节点分支：直接返回持有 ctx 的节点，不启动 goroutine，也丢弃 cancle
+//	}
+//
+// 对根节点（NewMergeCtx，其 t.ctx 为 context.Background()，Done()==nil）而言 preDone 恒为 nil，
+// 只要传入的 ctx 可取消（done!=nil），就会走最后一个早退分支：返回 &Mctx{ctx} 且不启动任何
+// goroutine。于是调用方显式传入的 cancle 被静默丢弃——即便该 ctx 之后被取消（Done 触发），
+// 序列也永远不会调用这个 cancle。
+//
+// 这与“序列通过调用传入的cancle取消传入的ctx”的约定相悖，也与非根节点下的行为不一致：
+// 同样的合并只要发生在一个可取消父节点下（preDone!=nil），MergeCtx 就会启动传播 goroutine，
+// 并在节点自身 ctx 被取消时调用 cancle（见对照用例
+// TestMergeCtxNonRootCancellableCtxCallsProvidedCancel）。
+//
+// 本用例在根节点上合并一个可取消的 ctx 并显式提供 cancle，随后取消该 ctx，期望 cancle 被调用；
+// 实际从未调用，从而证明该缺陷。
+func TestMergeCtxRootCancellableCtxDropsProvidedCancel(t *testing.T) {
+	t.Parallel()
+
+	ctxA, cancelA := context.WithCancel(context.Background())
+	var cancleCalled atomic.Bool
+
+	seq := NewMergeCtx()
+	// 根节点：preDone==nil，走 `return &Mctx{ctx}` 分支，cancle 被丢弃。
+	seq.MergeCtx(ctxA, func() { cancleCalled.Store(true) })
+
+	// 取消传入的 ctx：非根节点下 MergeCtx 会调用 cancle；根节点分支不会。
+	cancelA()
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if cancleCalled.Load() {
+			return
+		}
+		time.Sleep(time.Millisecond * 5)
+	}
+	t.Fatalf("根节点连接可取消 ctx（带显式 cancle）后 ctx 已取消，但 MergeCtx 从未调用传入的 cancle：" +
+		"preDone==nil 分支返回 &Mctx{ctx} 时静默丢弃了 cancle，违反 MergeCtx 文档约定")
+}
+
+// TestMergeCtxNonRootCancellableCtxCallsProvidedCancel 作为上述缺陷的对照基线：当同样的合并发生
+// 在一个可取消的父节点下（preDone!=nil）时，节点自身 ctx 被取消后，MergeCtx 会调用调用方传入的
+// cancle。本用例应通过，用以说明“丢弃 cancle”仅发生在其根节点早退分支，属于根节点特有的回归。
+func TestMergeCtxNonRootCancellableCtxCallsProvidedCancel(t *testing.T) {
+	t.Parallel()
+
+	parentCtx, cancelParent := context.WithCancel(context.Background())
+	defer cancelParent()
+
+	ctxB, cancelB := context.WithCancel(context.Background())
+	var cancleCalled atomic.Bool
+
+	seq := NewMergeCtx()
+	a := seq.MergeCtx(parentCtx)                          // 根节点 -> &Mctx{parentCtx}
+	a.MergeCtx(ctxB, func() { cancleCalled.Store(true) }) // preDone!=nil -> 起 goroutine 监听 ctxB.Done()
+
+	cancelB() // 取消节点自身 ctx
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if cancleCalled.Load() {
+			return
+		}
+		time.Sleep(time.Millisecond * 5)
+	}
+	t.Fatalf("非根节点下节点自身 ctx 已取消，MergeCtx 却未调用传入的 cancle")
+}
