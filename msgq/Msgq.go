@@ -253,12 +253,12 @@ func (m *Msgq) Pull_tag_chan[T any](key string, size int, ctx context.Context) (
 		return false
 	})
 	return func() {
+		running.Wait()
 		select {
 		case <-ctx.Done():
 		default:
 			cancelC()
 			unreg()
-			running.Wait()
 			close(c)
 		}
 	}, c
@@ -471,12 +471,12 @@ func (m *MsgType[T]) Pull_tag_chan(key string, size int, ctx context.Context) (c
 		return false
 	})
 	return func() {
+		running.Wait()
 		select {
 		case <-ctx.Done():
 		default:
 			cancelC()
 			unreg()
-			running.Wait()
 			close(c)
 		}
 	}, c
