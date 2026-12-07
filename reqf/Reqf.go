@@ -14,7 +14,6 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	flate "compress/flate"
@@ -74,8 +73,6 @@ type Rval struct {
 const (
 	defaultUA     = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/113.0.0.0 Safari/537.36"
 	defaultAccept = `text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8`
-	free          = iota
-	running
 )
 
 var (
@@ -94,7 +91,6 @@ var (
 type Req struct {
 	UsedTime           time.Duration
 	response           *http.Response
-	state              atomic.Int32
 	client             *http.Client
 	reqProxy           string
 	disableSystemProxy bool
@@ -113,16 +109,11 @@ type Req struct {
 
 func New() (t *Req) {
 	t = new(Req)
-	t.state.Store(free)
 	return
 }
 
-// Must call Fin()
+// not safe for multi goroutine
 func (t *Req) Reqf(val Rval) error {
-	for !t.state.CompareAndSwap(free, running) {
-		time.Sleep(time.Millisecond)
-	}
-
 	t.l.Lock()
 	if ctx, cancel, e := t.prepare(&val); e != nil {
 		return e
@@ -189,12 +180,6 @@ func (t *Req) ResponUnmarshal(f func(b []byte, v any) error, v any) error {
 	defer t.l.RUnlock()
 
 	return f(t.responBuf.Bytes(), v)
-}
-
-func (t *Req) Fin() {
-	for !t.state.CompareAndSwap(running, free) {
-		time.Sleep(time.Millisecond)
-	}
 }
 
 // f is response reader
@@ -397,14 +382,11 @@ func (t *Req) Wait() (err error) {
 	return
 }
 
+// Deprecated: use rval.Ctx.Cancle
 func (t *Req) Close() { t.Cancel() }
 
 // Deprecated: use rval.Ctx.Cancle
 func (t *Req) Cancel() {
-}
-
-func (t *Req) IsLive() bool {
-	return t.state.Load() == running
 }
 
 func (t *Req) prepareRes() (e error) {

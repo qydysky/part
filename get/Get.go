@@ -34,7 +34,6 @@ func Get(r reqf.Rval) (o *get) {
 		(*o).Response = r
 		return nil
 	})
-	R.Fin()
 	return
 }
 

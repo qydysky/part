@@ -16,12 +16,20 @@ import (
 
 	compress "github.com/qydysky/part/compress"
 	pio "github.com/qydysky/part/io"
+	pool "github.com/qydysky/part/pool"
 	web "github.com/qydysky/part/web"
 )
 
 var addr = "127.0.0.1:10001"
 
-var reuse = New()
+var reqPool = pool.New(
+	pool.PoolFunc[Req]{
+		New: func() *Req {
+			return New()
+		},
+	},
+	100,
+)
 
 func init() {
 	s := web.New(&http.Server{
@@ -128,19 +136,21 @@ func init() {
 // https 10879 B/op        141 allocs/op
 // http  9560 B/op        106 allocs/op
 func Benchmark_1(b *testing.B) {
+	reuse := reqPool.Get()
+	defer reqPool.Put(reuse)
 	reuse.Reqf(Rval{
 		Url: "http://" + addr + "/reply",
 	})
-	reuse.Fin()
 	for b.Loop() {
 		reuse.Reqf(Rval{
 			Url: "http://" + addr + "/reply",
 		})
-		reuse.Fin()
 	}
 }
 
 func Test_10(t *testing.T) {
+	reuse := reqPool.Get()
+	defer reqPool.Put(reuse)
 	// client trace to log whether the request's underlying tcp connection was re-used
 	clientTrace := &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {
@@ -153,25 +163,23 @@ func Test_10(t *testing.T) {
 		Ctx: traceCtx,
 		Url: "https://www.baidu.com/1",
 	})
-	reuse.Fin()
 	reuse.Reqf(Rval{
 		Ctx: traceCtx,
 		Url: "https://www.bilibili.com/",
 	})
-	reuse.Fin()
 	reuse.Reqf(Rval{
 		Ctx: traceCtx,
 		Url: "https://www.baidu.com/3",
 	})
-	reuse.Fin()
 	reuse.Reqf(Rval{
 		Ctx: traceCtx,
 		Url: "https://www.bilibili.com/",
 	})
-	reuse.Fin()
 }
 
 func Test_9(t *testing.T) {
+	reuse := reqPool.Get()
+	defer reqPool.Put(reuse)
 	reuse.Reqf(Rval{
 		Url:                   "http://" + addr + "1/nores",
 		ResponseHeaderTimeout: 500,
@@ -179,10 +187,11 @@ func Test_9(t *testing.T) {
 	if reuse.ResStatusCode() != 0 {
 		t.Fatal()
 	}
-	reuse.Fin()
 }
 
 func Test_7(t *testing.T) {
+	reuse := reqPool.Get()
+	defer reqPool.Put(reuse)
 	e := reuse.Reqf(Rval{
 		Url:                   "http://" + addr + "/nores",
 		ResponseHeaderTimeout: 500,
@@ -190,10 +199,11 @@ func Test_7(t *testing.T) {
 	if !IsTimeout(e) {
 		t.Fatal(e)
 	}
-	reuse.Fin()
 }
 
 func Test_6(t *testing.T) {
+	reuse := reqPool.Get()
+	defer reqPool.Put(reuse)
 	if e := reuse.Reqf(Rval{
 		Url: "http://" + addr + "/header",
 		Header: map[string]string{
@@ -208,10 +218,11 @@ func Test_6(t *testing.T) {
 		}
 		return nil
 	})
-	reuse.Fin()
 }
 
 func Test_8(t *testing.T) {
+	reuse := reqPool.Get()
+	defer reqPool.Put(reuse)
 	reuse.Reqf(Rval{
 		Url:     "http://" + addr + "/reply",
 		PostStr: "123",
@@ -222,7 +233,6 @@ func Test_8(t *testing.T) {
 		}
 		return nil
 	})
-	reuse.Fin()
 	reuse.Reqf(Rval{
 		Url: "http://" + addr + "/reply",
 	})
@@ -232,21 +242,23 @@ func Test_8(t *testing.T) {
 		}
 		return nil
 	})
-	reuse.Fin()
 }
 
 // go test -timeout 30s -run ^Test_reuse$ github.com/qydysky/part/reqf -race -count=1 -v -memprofile mem.out
 func Test_reuse(t *testing.T) {
+	reuse := reqPool.Get()
+	defer reqPool.Put(reuse)
 	for i := 0; i < 20; i++ {
 		reuse.Reqf(Rval{
 			Url: "http://" + addr + "/no",
 		})
-		reuse.Fin()
 	}
 }
 
 // 2710            430080 ns/op            9896 B/op        111 allocs/op
 func Benchmark(b *testing.B) {
+	reuse := reqPool.Get()
+	defer reqPool.Put(reuse)
 	rval := Rval{
 		Url: "http://" + addr + "/no",
 	}
@@ -260,11 +272,12 @@ func Benchmark(b *testing.B) {
 			}
 			return nil
 		})
-		reuse.Fin()
 	}
 }
 
 func Test15(t *testing.T) {
+	reuse := reqPool.Get()
+	defer reqPool.Put(reuse)
 	i, o := io.Pipe()
 
 	if e := reuse.Reqf(Rval{
@@ -289,7 +302,6 @@ func Test15(t *testing.T) {
 	if !errors.Is(reuse.Wait(), ActReq.ErrCopyRes) {
 		t.Fatal()
 	}
-	reuse.Fin()
 }
 
 func Test14(t *testing.T) {
@@ -309,8 +321,6 @@ func Test14(t *testing.T) {
 	}); e != nil {
 		t.Log(e)
 	}
-	defer r.Fin()
-
 	start := time.Now()
 
 	t.Log("Do", time.Since(start))
@@ -347,7 +357,6 @@ func Test_req13(t *testing.T) {
 		Timeout: 1000,
 		Retry:   2,
 	})
-	r.Fin()
 	if e.Error() != "403 Forbidden" {
 		t.Fatal(e.Error())
 	}
@@ -366,10 +375,11 @@ func Test_req7(t *testing.T) {
 	if !IsCancel(r.Wait()) {
 		t.Error("async Cancel fail")
 	}
-	r.Fin()
 }
 
 func Benchmark_req10(b *testing.B) {
+	reuse := reqPool.Get()
+	defer reqPool.Put(reuse)
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		// reuse.Reqf(Rval{
@@ -390,11 +400,12 @@ func Benchmark_req10(b *testing.B) {
 			}
 			return nil
 		})
-		reuse.Fin()
 	}
 }
 
 func Test_req(t *testing.T) {
+	reuse := reqPool.Get()
+	defer reqPool.Put(reuse)
 	t.Parallel()
 	reuse.Reqf(Rval{
 		Url: "http://" + addr + "/br",
@@ -405,7 +416,6 @@ func Test_req(t *testing.T) {
 		}
 		return nil
 	})
-	reuse.Fin()
 	reuse.Reqf(Rval{
 		Url: "http://" + addr + "/gzip",
 	})
@@ -415,7 +425,6 @@ func Test_req(t *testing.T) {
 		}
 		return nil
 	})
-	reuse.Fin()
 	reuse.Reqf(Rval{
 		Url: "http://" + addr + "/flate",
 	})
@@ -425,7 +434,6 @@ func Test_req(t *testing.T) {
 		}
 		return nil
 	})
-	reuse.Fin()
 }
 
 type J struct {
@@ -433,6 +441,8 @@ type J struct {
 }
 
 func Test_req12(t *testing.T) {
+	reuse := reqPool.Get()
+	defer reqPool.Put(reuse)
 	t.Parallel()
 	reuse.Reqf(Rval{
 		Url:     "http://" + addr + "/json",
@@ -446,7 +456,6 @@ func Test_req12(t *testing.T) {
 		}
 		return nil
 	})
-	reuse.Fin()
 }
 
 func Test_req2(t *testing.T) {
@@ -460,7 +469,6 @@ func Test_req2(t *testing.T) {
 		if !IsTimeout(e) {
 			t.Error("Timeout fail")
 		}
-		r.Fin()
 	}
 }
 
@@ -476,7 +484,6 @@ func Test_req4(t *testing.T) {
 		if e := r.Wait(); !IsTimeout(e) {
 			t.Error("Async Timeout fail", e)
 		}
-		r.Fin()
 	}
 }
 
@@ -541,7 +548,6 @@ func Test_req11(t *testing.T) {
 		if !IsCancel(e) {
 			t.Error("Cancel fail")
 		}
-		r.Fin()
 	}
 }
 
@@ -566,7 +572,6 @@ func Test_req9(t *testing.T) {
 		if r.Wait() != nil {
 			t.Fatal()
 		}
-		r.Fin()
 	}
 }
 
@@ -590,7 +595,6 @@ func Test_req8(t *testing.T) {
 		if !IsCancel(r.Wait()) {
 			t.Fatal("read from block response")
 		}
-		r.Fin()
 	}
 }
 
@@ -634,7 +638,6 @@ func Test_req3(t *testing.T) {
 			Async:      true,
 		})
 		<-c
-		r.Fin()
 	}
 	{
 		rc, wc := io.Pipe()
@@ -652,7 +655,6 @@ func Test_req3(t *testing.T) {
 			Async:      true,
 		})
 		<-c
-		r.Fin()
 	}
 	{
 		rc, wc := io.Pipe()
@@ -671,7 +673,6 @@ func Test_req3(t *testing.T) {
 			t.Error(e)
 		}
 		<-c
-		r.Fin()
 	}
 	{
 		rc, wc := io.Pipe()
@@ -692,7 +693,6 @@ func Test_req3(t *testing.T) {
 			Async:      true,
 		})
 		<-c
-		r.Fin()
 	}
 	{
 		r.Reqf(Rval{
@@ -706,7 +706,6 @@ func Test_req3(t *testing.T) {
 			}
 			return nil
 		})
-		r.Fin()
 	}
 	{
 		var wg sync.WaitGroup
@@ -734,7 +733,6 @@ func Test_req3(t *testing.T) {
 			}
 			return nil
 		})
-		r.Fin()
 		wg.Wait()
 	}
 }
@@ -752,7 +750,6 @@ func Test_req5(t *testing.T) {
 		}
 		return nil
 	})
-	r.Fin()
 
 	raw := NewRawReqRes()
 	buf := []byte("123")
@@ -775,5 +772,4 @@ func Test_req5(t *testing.T) {
 	if !bytes.Equal([]byte("123"), buf) {
 		t.Fatal(buf)
 	}
-	r.Fin()
 }
