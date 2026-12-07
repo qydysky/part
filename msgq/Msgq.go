@@ -9,7 +9,6 @@ import (
 	"go/build"
 	"runtime"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -30,7 +29,7 @@ type Msgq struct {
 
 type msgqItem[T any] struct {
 	callTree *string
-	disable  atomic.Bool
+	disable  psync.Access
 	f        func(T) (disable bool)
 }
 
@@ -62,7 +61,7 @@ func (m *Msgq) register[T any](mp *msgqItem[T], f func(v any) *list.Element) (ca
 
 	f(mp)
 	return func() {
-		mp.disable.Store(true)
+		mp.disable.Off()
 		m.removeDisable[T](m.someNeedRemove.CompareAndSwap(false, true), false)
 	}
 }
@@ -105,20 +104,24 @@ func (m *Msgq) push[T any](msg T, isLock bool) {
 		}
 
 		for el := m.funcs.Front(); el != nil; el = el.Next() {
-			if mi, ok := el.Value.(*msgqItem[T]); ok && !mi.disable.Load() {
+			if mi, ok := el.Value.(*msgqItem[T]); ok && mi.disable.In() {
 				pullCalltree.Store(mi.callTree)
 				if mi.f(msg) {
-					mi.disable.Store(true)
+					mi.disable.OutAndOff()
 					m.removeDisable[T](m.someNeedRemove.CompareAndSwap(false, true), isLock)
+				} else {
+					mi.disable.Out()
 				}
 			}
 		}
 	} else {
 		for el := m.funcs.Front(); el != nil; el = el.Next() {
-			if mi, ok := el.Value.(*msgqItem[T]); ok && !mi.disable.Load() {
+			if mi, ok := el.Value.(*msgqItem[T]); ok && mi.disable.In() {
 				if mi.f(msg) {
-					mi.disable.Store(true)
+					mi.disable.OutAndOff()
 					m.removeDisable[T](m.someNeedRemove.CompareAndSwap(false, true), isLock)
+				} else {
+					mi.disable.Out()
 				}
 			}
 		}
@@ -147,7 +150,7 @@ func (m *Msgq) removeDisable[T any](sig bool, isLock bool) {
 			}
 			all := m.allNeedRemove.Swap(false)
 			for el := m.funcs.Front(); el != nil; el = el.Next() {
-				if mi, ok := el.Value.(*msgqItem[T]); all || (ok && mi.disable.Load()) {
+				if mi, ok := el.Value.(*msgqItem[T]); all || (ok && mi.disable.IsOff()) {
 					m.funcs.Remove(el)
 				}
 			}
@@ -229,11 +232,8 @@ func (m *Msgq) PushLockSign(Tag string) {
 func (m *Msgq) Pull_tag_chan[T any](key string, size int, ctx context.Context) (cancel func(), ch <-chan T) {
 	c := make(chan T, size)
 	ctx, cancelC := context.WithCancel(ctx)
-	var running sync.WaitGroup
 	unreg := m.Register(func(data *Msgq_tag_data[T]) bool {
 		if data.Tag == key {
-			running.Add(1)
-			defer running.Done()
 			select {
 			case <-ctx.Done():
 				close(c)
@@ -253,13 +253,14 @@ func (m *Msgq) Pull_tag_chan[T any](key string, size int, ctx context.Context) (
 		return false
 	})
 	return func() {
-		running.Wait()
 		select {
 		case <-ctx.Done():
 		default:
 			cancelC()
 			unreg()
-			close(c)
+			if _, ok := <-c; ok {
+				close(c)
+			}
 		}
 	}, c
 }
@@ -447,11 +448,8 @@ func (m *MsgType[T]) PushLock_tag(Tag string, Data T) {
 func (m *MsgType[T]) Pull_tag_chan(key string, size int, ctx context.Context) (cancel func(), ch <-chan T) {
 	c := make(chan T, size)
 	ctx, cancelC := context.WithCancel(ctx)
-	var running sync.WaitGroup
 	unreg := m.m.Register(func(data *MsgType_tag_data[T]) bool {
 		if data.Tag == key {
-			running.Add(1)
-			defer running.Done()
 			select {
 			case <-ctx.Done():
 				close(c)
@@ -471,13 +469,14 @@ func (m *MsgType[T]) Pull_tag_chan(key string, size int, ctx context.Context) (c
 		return false
 	})
 	return func() {
-		running.Wait()
 		select {
 		case <-ctx.Done():
 		default:
 			cancelC()
 			unreg()
-			close(c)
+			if _, ok := <-c; ok {
+				close(c)
+			}
 		}
 	}, c
 }
