@@ -9,7 +9,6 @@ import (
 	"go/build"
 	"runtime"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -231,26 +230,19 @@ func (m *Msgq) PushLockSign(Tag string) {
 }
 
 func (m *Msgq) Pull_tag_chan[T any](key string, size int, ctx context.Context) (cancel func(), ch <-chan T) {
-	var cl sync.Once
 	c := make(chan T, size)
 	ctx, cancelC := context.WithCancel(ctx)
 	unreg := m.Register(func(data *Msgq_tag_data[T]) bool {
 		if data.Tag == key {
-			select {
-			case <-ctx.Done():
-				cl.Do(func() {
+			for empty := false; !empty; {
+				select {
+				case <-ctx.Done():
 					close(c)
-				})
-				return true
-			default:
-				empty := false
-				for !empty {
-					select {
-					case <-c:
-					default:
-						c <- data.Data
-						empty = true
-					}
+					return true
+				case <-c:
+				default:
+					c <- data.Data
+					empty = true
 				}
 			}
 		}
@@ -261,10 +253,8 @@ func (m *Msgq) Pull_tag_chan[T any](key string, size int, ctx context.Context) (
 		case <-ctx.Done():
 		default:
 			cancelC()
+			m.Push_tag(key, new(Msgq_tag_data[T]))
 			unreg()
-			cl.Do(func() {
-				close(c)
-			})
 		}
 	}, c
 }
@@ -450,26 +440,19 @@ func (m *MsgType[T]) PushLock_tag(Tag string, Data T) {
 }
 
 func (m *MsgType[T]) Pull_tag_chan(key string, size int, ctx context.Context) (cancel func(), ch <-chan T) {
-	var cl sync.Once
 	c := make(chan T, size)
 	ctx, cancelC := context.WithCancel(ctx)
 	unreg := m.m.Register(func(data *MsgType_tag_data[T]) bool {
 		if data.Tag == key {
-			select {
-			case <-ctx.Done():
-				cl.Do(func() {
+			for empty := false; !empty; {
+				select {
+				case <-ctx.Done():
 					close(c)
-				})
-				return true
-			default:
-				empty := false
-				for !empty {
-					select {
-					case <-c:
-					default:
-						c <- *data.Data
-						empty = true
-					}
+					return true
+				case <-c:
+				default:
+					c <- *data.Data
+					empty = true
 				}
 			}
 		}
@@ -480,10 +463,8 @@ func (m *MsgType[T]) Pull_tag_chan(key string, size int, ctx context.Context) (c
 		case <-ctx.Done():
 		default:
 			cancelC()
+			m.Push_tag(key, *new(T))
 			unreg()
-			cl.Do(func() {
-				close(c)
-			})
 		}
 	}, c
 }

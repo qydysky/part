@@ -70,7 +70,6 @@ func Test1(t *testing.T) {
 		}
 		return nil
 	})
-	r.Fin()
 }
 
 func Test2(t *testing.T) {
@@ -128,7 +127,6 @@ func Test2(t *testing.T) {
 		t.Log(pu.B2S(f(pu.S2B("id"))))
 		t.Log(pu.B2S(f(pu.S2B("data"))))
 	}
-	r.Fin()
 }
 
 func Test3(t *testing.T) {
@@ -161,7 +159,6 @@ func Test3(t *testing.T) {
 			t.Log(a)
 		}
 	}
-	r.Fin()
 }
 
 func Test4(t *testing.T) {
@@ -196,5 +193,4 @@ func Test4(t *testing.T) {
 			t.Log(a)
 		}
 	}
-	r.Fin()
 }

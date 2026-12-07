@@ -97,7 +97,6 @@ func Test_WriteTimeout(t *testing.T) {
 		}
 		return nil
 	})
-	r.Fin()
 	keepWrite = true
 	r.Reqf(reqf.Rval{
 		Ctx: traceCtx,
@@ -109,7 +108,6 @@ func Test_WriteTimeout(t *testing.T) {
 		}
 		return nil
 	})
-	r.Fin()
 	keepWrite = false
 	r.Reqf(reqf.Rval{
 		Ctx: traceCtx,
@@ -121,7 +119,6 @@ func Test_WriteTimeout(t *testing.T) {
 		}
 		return nil
 	})
-	r.Fin()
 
 	if !slices.Equal(reuses, []bool{false, false, true}) {
 		t.Fatal()
@@ -163,18 +160,15 @@ func Test_IdleTimeout(t *testing.T) {
 		Ctx: traceCtx,
 		Url: "http://127.0.0.1:13000/",
 	})
-	r.Fin()
 	r.Reqf(reqf.Rval{
 		Ctx: traceCtx,
 		Url: "http://127.0.0.1:13000/",
 	})
-	r.Fin()
 	time.Sleep(time.Second)
 	r.Reqf(reqf.Rval{
 		Ctx: traceCtx,
 		Url: "http://127.0.0.1:13000/",
 	})
-	r.Fin()
 
 	if !slices.Equal(reuses, []bool{false, true, false}) {
 		t.Fatal()
@@ -212,7 +206,6 @@ func Test_Timeout(t *testing.T) {
 		}
 		return nil
 	})
-	r.Fin()
 }
 
 func TestMain(t *testing.T) {
@@ -287,7 +280,6 @@ func Test_Mod(t *testing.T) {
 			}
 			return nil
 		})
-		r.Fin()
 		r.Reqf(reqf.Rval{
 			Url: "http://127.0.0.1:13000/mod",
 			Header: map[string]string{
@@ -300,7 +292,6 @@ func Test_Mod(t *testing.T) {
 				return nil
 			})
 		}
-		r.Fin()
 	}
 	time.Sleep(time.Second)
 }
@@ -333,7 +324,6 @@ func Test_Server(t *testing.T) {
 			}
 			return nil
 		})
-		r.Fin()
 	}
 	{
 		r.Reqf(reqf.Rval{
@@ -345,7 +335,6 @@ func Test_Server(t *testing.T) {
 			}
 			return nil
 		})
-		r.Fin()
 	}
 }
 
@@ -725,7 +714,6 @@ func Test_Server2(t *testing.T) {
 			}
 			return nil
 		})
-		r.Fin()
 	}
 	{
 		r.Reqf(reqf.Rval{
@@ -737,7 +725,6 @@ func Test_Server2(t *testing.T) {
 			}
 			return nil
 		})
-		r.Fin()
 	}
 }
 
@@ -777,7 +764,6 @@ func Test_ServerSyncMap(t *testing.T) {
 			}
 			return nil
 		})
-		r.Fin()
 		r.Reqf(reqf.Rval{
 			Url: "http://127.0.0.1:13000/2",
 		})
@@ -787,7 +773,6 @@ func Test_ServerSyncMap(t *testing.T) {
 				return nil
 			})
 		}
-		r.Fin()
 		m.Store("/2/", nil)
 		r.Reqf(reqf.Rval{
 			Url: "http://127.0.0.1:13000/2/",
@@ -798,7 +783,6 @@ func Test_ServerSyncMap(t *testing.T) {
 				return nil
 			})
 		}
-		r.Fin()
 	}
 }
 
@@ -861,7 +845,6 @@ func Test_ClientBlock(t *testing.T) {
 			Async:               true,
 		})
 		<-c
-		r.Fin()
 	}
 }
 
@@ -924,7 +907,6 @@ func Test_ServerSyncMapP(t *testing.T) {
 	if res.Message != "ok" {
 		t.Fatal("")
 	}
-	r.Fin()
 	r.Reqf(reqf.Rval{
 		Url: "http://127.0.0.1:13002/",
 	})
@@ -937,7 +919,6 @@ func Test_ServerSyncMapP(t *testing.T) {
 	if data, ok := res.Data.(map[string]any); !ok || data["path"].(string) != "/" {
 		t.Fatal("")
 	}
-	r.Fin()
 	r.Reqf(reqf.Rval{
 		Url: "http://127.0.0.1:13002/1",
 	})
@@ -945,7 +926,6 @@ func Test_ServerSyncMapP(t *testing.T) {
 	if data, ok := res.Data.(map[string]any); !ok || data["path"].(string) != "/" {
 		t.Fatal("")
 	}
-	r.Fin()
 	r.Reqf(reqf.Rval{
 		Url: "http://127.0.0.1:13002/1/",
 	})
@@ -958,14 +938,12 @@ func Test_ServerSyncMapP(t *testing.T) {
 	if data, ok := res.Data.(map[string]any); !ok || data["path"].(string) != "/1/" {
 		t.Fatal("")
 	}
-	r.Fin()
 	r.Reqf(reqf.Rval{
 		Url: "http://127.0.0.1:13002/2",
 	})
 	if r.ResStatusCode() != 404 {
 		t.Fatal("")
 	}
-	r.Fin()
 	r.Reqf(reqf.Rval{
 		Url: "http://127.0.0.1:13002/1/23",
 	})
@@ -973,7 +951,6 @@ func Test_ServerSyncMapP(t *testing.T) {
 	if data, ok := res.Data.(map[string]any); !ok || data["path"].(string) != "/1/" {
 		t.Fatal("")
 	}
-	r.Fin()
 	r.Reqf(reqf.Rval{
 		Url: "http://127.0.0.1:13002/1/2/3",
 	})
@@ -981,7 +958,6 @@ func Test_ServerSyncMapP(t *testing.T) {
 	if data, ok := res.Data.(map[string]any); !ok || data["path"].(string) != "/1/" {
 		t.Fatal("")
 	}
-	r.Fin()
 	r.Reqf(reqf.Rval{
 		Url: "http://127.0.0.1:13002/1/2",
 	})
@@ -1069,5 +1045,4 @@ func Test_limit(t *testing.T) {
 	r.Reqf(reqf.Rval{
 		Url: "http://localhost:13003/",
 	})
-	r.Fin()
 }
