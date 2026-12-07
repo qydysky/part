@@ -111,14 +111,19 @@ type Req struct {
 	l                  sync.RWMutex
 }
 
-func New() *Req {
-	return new(Req)
+func New() (t *Req) {
+	t = new(Req)
+	t.state.Store(free)
+	return
 }
 
+// Must call Fin()
 func (t *Req) Reqf(val Rval) error {
-	t.l.Lock()
-	t.state.Store(running)
+	for !t.state.CompareAndSwap(free, running) {
+		time.Sleep(time.Millisecond)
+	}
 
+	t.l.Lock()
 	if ctx, cancel, e := t.prepare(&val); e != nil {
 		return e
 	} else if !val.Async {
@@ -186,6 +191,12 @@ func (t *Req) ResponUnmarshal(f func(b []byte, v any) error, v any) error {
 	return f(t.responBuf.Bytes(), v)
 }
 
+func (t *Req) Fin() {
+	for !t.state.CompareAndSwap(running, free) {
+		time.Sleep(time.Millisecond)
+	}
+}
+
 // f is response reader
 //
 // such as Rval.SaveToPipe.Read,Rval.RawPipe.ResRead
@@ -244,7 +255,6 @@ func (t *Req) reqfM(ctx context.Context, ctxf1 context.CancelCauseFunc, val Rval
 
 	ctxf1(nil)
 	t.clean(&val)
-	t.state.Store(free)
 }
 
 func (t *Req) reqf(ctx context.Context, val Rval) (err error) {
