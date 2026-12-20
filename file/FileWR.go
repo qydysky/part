@@ -597,7 +597,7 @@ func (t *File) ReadToBuf(buf *[]byte, perReadSize int, maxReadSize int) (e error
 	if info, e := t.Stat(); e == nil && info.Size() > int64(maxReadSize) {
 		return ErrMaxReadSizeReach
 	} else if info.Size() > int64(cap(*buf)) {
-		*buf = append(*buf, make([]byte, info.Size()-int64(cap(*buf)))...)
+		*buf = make([]byte, info.Size())
 	}
 	clear(*buf)
 	*buf = (*buf)[:cap(*buf)]
@@ -625,8 +625,7 @@ func (t *File) ReadToBuf(buf *[]byte, perReadSize int, maxReadSize int) (e error
 			break
 		}
 
-		copy((*buf)[total:], tmpArea[:n])
-		total += n
+		total += copy((*buf)[total:], tmpArea[:n])
 	}
 
 	if maxReadSize <= total {
