@@ -86,11 +86,13 @@ func (t *MapExceeded[K, V]) LoadOrStore(k K) (vr V, loaded bool, store func(v1 V
 	})
 	v := actual.(*mapExceededItem[V])
 	v.wait.RLock()
-	exp := v.exceeded
-	vr = v.data
-	v.wait.RUnlock()
-	if !loaded || !time.Now().Before(exp) {
+	if loaded && time.Now().Before(v.exceeded) {
+		vr = v.data
+	} else {
 		loaded = false
+	}
+	v.wait.RUnlock()
+	if !loaded {
 		store = func(v1 V, dur time.Duration) {
 			v.wait.Lock()
 			v.data = v1
