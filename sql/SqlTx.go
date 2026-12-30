@@ -177,13 +177,17 @@ func (t *SqlTx) DoPlaceHolder(sqlf *SqlFunc, queryPtr any, replaceF ReplaceF) *S
 					replaceS += `,`
 				}
 			}
-			sqlf.Sql = strings.ReplaceAll(sqlf.Sql, v.key, replaceS)
-			for i := range toAnySlice(v.val) {
-				sqlf.Args = append(sqlf.Args, i)
+			for strings.Contains(sqlf.Sql, v.key) {
+				sqlf.Sql = strings.Replace(sqlf.Sql, v.key, replaceS, 1)
+				for i := range toAnySlice(v.val) {
+					sqlf.Args = append(sqlf.Args, i)
+				}
 			}
 		} else {
-			sqlf.Sql = strings.ReplaceAll(sqlf.Sql, v.key, replaceF(k, v.key))
-			sqlf.Args = append(sqlf.Args, v.val)
+			for strings.Contains(sqlf.Sql, v.key) {
+				sqlf.Sql = strings.Replace(sqlf.Sql, v.key, replaceF(k, v.key), 1)
+				sqlf.Args = append(sqlf.Args, v.val)
+			}
 		}
 	}
 	return t
